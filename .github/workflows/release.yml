@@ -135,10 +135,10 @@ jobs:
 
       - name: Run tests
         if: ${{ inputs.run_tests }}
-        run: cargo test --locked
+        run: cargo test
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Download appimagetool (x86_64)
         run: |
