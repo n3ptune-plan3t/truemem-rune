@@ -668,7 +668,7 @@ fn fmt_diff(metric: &str, x: f64, y: f64) -> String {
             if di == 0 {
                 "same".to_string()
             } else {
-                format!("{di:+d}")
+                format!("{di:+}")
             }
         }
         _ => {
