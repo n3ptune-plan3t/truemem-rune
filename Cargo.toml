@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 libc = "0.2"
 rune = { git = "https://github.com/anomalyco/rune", rev = "96326c69f2c2e9440ad6a8782fd38085949396e4" }
+
+[patch.crates-io]
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "96326c69f2c2e9440ad6a8782fd38085949396e4" }
