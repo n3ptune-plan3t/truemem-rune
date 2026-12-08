@@ -164,6 +164,7 @@ pub struct Totals {
     pub lim: u64,
 }
 
+#[derive(Debug)]
 pub struct CollectorState {
     pub last_instant: Option<Instant>,
     pub prev_ticks: HashMap<u32, u64>,
