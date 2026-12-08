@@ -26,6 +26,7 @@ pub struct AppState {
     pub last_refresh: Instant,
     pub by_app: bool,
     pub sort: SortCol,
+    pub sort_asc: bool,
     pub detail: bool,
     pub paused: bool,
     pub cursor: usize,
@@ -44,7 +45,8 @@ impl AppState {
         let procs = collector.collect(!cli.no_gpu);
         let by_app = !cli.processes;
         let sort = SortCol::Pss;
-        let (rows, totals) = build_rows(&procs, by_app, sort);
+        let sort_asc = default_asc(sort);
+        let (rows, totals) = sorted_rows(&procs, by_app, sort, sort_asc);
         let selected_key = rows.first().map(|r| r.key.clone());
         let detail = cli.details;
 
@@ -57,6 +59,7 @@ impl AppState {
             last_refresh: Instant::now(),
             by_app,
             sort,
+            sort_asc,
             detail,
             paused: false,
             cursor: 0,
@@ -83,7 +86,7 @@ impl AppState {
     }
 
     pub fn rebuild(&mut self) {
-        let (rows, totals) = build_rows(&self.procs, self.by_app, self.sort);
+        let (rows, totals) = sorted_rows(&self.procs, self.by_app, self.sort, self.sort_asc);
         self.rows = rows;
         self.totals = totals;
         self.sync_cursor_and_scroll();
@@ -112,6 +115,20 @@ impl AppState {
         }
         let max_off = self.rows.len().saturating_sub(vis);
         self.scroll_offset = self.scroll_offset.min(max_off);
+    }
+
+    /// Click on a column header: same column flips direction, a new one starts at its natural order.
+    pub fn set_sort(&mut self, col: SortCol) {
+        if self.sort == col {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort = col;
+            self.sort_asc = default_asc(col);
+        }
+        self.cursor = 0;
+        self.scroll_offset = 0;
+        self.rebuild();
+        self.selected_key = self.rows.first().map(|r| r.key.clone());
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
@@ -194,12 +211,24 @@ impl AppState {
             'k' => self.move_cursor(-1),
             _ => {
                 if let Some(col) = SortCol::from_key(lower) {
-                    self.sort = col;
-                    self.rebuild();
+                    self.set_sort(col);
                 }
             }
         }
     }
+}
+
+/// Names read best A-Z; every number column starts biggest-first.
+fn default_asc(col: SortCol) -> bool {
+    matches!(col, SortCol::Name)
+}
+
+fn sorted_rows(procs: &[ProcSample], by_app: bool, sort: SortCol, asc: bool) -> (Vec<Row>, Totals) {
+    let (mut rows, totals) = build_rows(procs, by_app, sort);
+    if asc != default_asc(sort) {
+        rows.reverse();
+    }
+    (rows, totals)
 }
 
 pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
@@ -280,31 +309,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             )
             .on_press(|st: &mut AppState| st.handle_key_char('a')),
     );
-
-    for (key_char, col_enum) in [
-        ('m', SortCol::Pss),
-        ('f', SortCol::Uss),
-        ('g', SortCol::Gpu),
-        ('c', SortCol::Cpu),
-        ('n', SortCol::Name),
-        ('r', SortCol::Rss),
-        ('s', SortCol::Swap),
-        ('x', SortCol::Dmab),
-    ] {
-        let active = s.sort == col_enum;
-        controls = controls.child(
-            el().key(format!("btn-sort-{key_char}"))
-                .px(8.0).py(5.0)
-                .radius(6.0)
-                .fill(if active {
-                    hx("#2f4f7f")
-                } else {
-                    hx("#222632")
-                })
-                .child(text(col_enum.label()).color(hx("#f3f4f6")))
-                .on_press(move |st: &mut AppState| st.handle_key_char(key_char)),
-        );
-    }
 
     controls = controls
         .child(
@@ -397,41 +401,48 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         return root.child(cmp_box);
     }
 
-    // Column header
-    let header_str = if s.detail {
-        format!(
-            "{:<24}{:>6}{:>10}{:>10}{:>7}{:>10}{:>7}{:>10}{:>10}{:>10}  Bar",
-            if s.by_app { "App" } else { "Process" },
-            "Procs",
-            "RAM",
-            "Frees",
-            "%RAM",
-            "GPU",
-            "CPU",
-            "RSS",
-            "Swap",
-            "DMABUF"
-        )
-    } else {
-        format!(
-            "{:<28}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}  Bar",
-            if s.by_app { "App" } else { "Process" },
-            "Procs",
-            "RAM",
-            "Frees",
-            "%RAM",
-            "GPU",
-            "CPU"
-        )
+    // Table: fixed-width cells so every column lines up; headers sort on click.
+    struct Col {
+        title: &'static str,
+        width: f32,
+        right: bool,
+        sort: Option<SortCol>,
+        detail_only: bool,
+    }
+    let cols = [
+        Col { title: if s.by_app { "App" } else { "Process" }, width: 230.0, right: false, sort: Some(SortCol::Name), detail_only: false },
+        Col { title: "Procs", width: 64.0, right: true, sort: None, detail_only: false },
+        Col { title: "RAM", width: 92.0, right: true, sort: Some(SortCol::Pss), detail_only: false },
+        Col { title: "Frees", width: 92.0, right: true, sort: Some(SortCol::Uss), detail_only: false },
+        Col { title: "%RAM", width: 70.0, right: true, sort: Some(SortCol::Pss), detail_only: false },
+        Col { title: "GPU", width: 92.0, right: true, sort: Some(SortCol::Gpu), detail_only: false },
+        Col { title: "CPU", width: 70.0, right: true, sort: Some(SortCol::Cpu), detail_only: false },
+        Col { title: "RSS", width: 92.0, right: true, sort: Some(SortCol::Rss), detail_only: true },
+        Col { title: "Swap", width: 92.0, right: true, sort: Some(SortCol::Swap), detail_only: true },
+        Col { title: "DMABUF", width: 92.0, right: true, sort: Some(SortCol::Dmab), detail_only: true },
+    ];
+    let cell = |width: f32, right: bool| {
+        let c = row().w(width).px(6.0).align_y(rune::Align::Center);
+        if right { c.justify_end() } else { c }
     };
 
-    root = root.child(
-        el().key("table-header")
-            .w_full()
-            .px(8.0).py(6.0)
-            .fill(hx("#1f2433"))
-            .child(text(header_str).color(hx("#f9fafb"))),
-    );
+    let mut header = row().key("table-header").w_full().px(8.0).py(6.0).fill(hx("#1f2433"));
+    for (i, c) in cols.iter().enumerate() {
+        if c.detail_only && !s.detail {
+            continue;
+        }
+        let active = c.sort.is_some_and(|sc| sc == s.sort) && c.title != "%RAM";
+        let arrow = if active { if s.sort_asc { " ▲" } else { " ▼" } } else { "" };
+        let label = text(format!("{}{arrow}", c.title))
+            .color(if active { hx("#93c5fd") } else { hx("#f9fafb") });
+        let mut h = cell(c.width, c.right).key(format!("th-{i}")).radius(4.0).child(label);
+        if let Some(sc) = c.sort {
+            h = h.on_press(move |st: &mut AppState| st.set_sort(sc));
+        }
+        header = header.child(h);
+    }
+    header = header.child(row().w(110.0).px(6.0).child(text("Bar").color(hx("#f9fafb"))));
+    root = root.child(header);
 
     // Visible scrolled slice
     let start = s.scroll_offset.min(s.rows.len());
@@ -441,38 +452,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let abs_idx = start + rel_idx;
         let is_cursor = abs_idx == s.cursor;
         let mark_idx = s.marks.iter().position(|m| m == &r.key).map(|i| i + 1);
-        let prefix = match mark_idx {
-            Some(n) => format!("[{n}] "),
-            None => "    ".to_string(),
-        };
-
-        let line = if s.detail {
-            format!(
-                "{prefix}{:<20}{:>6}{:>10}{:>10}{:>7}{:>10}{:>7}{:>10}{:>10}{:>10}  {}",
-                r.name.chars().take(20).collect::<String>(),
-                r.n,
-                fmt_bytes(r.pss),
-                fmt_bytes(r.uss),
-                format!("{:.1}%", r.pct),
-                fmt_bytes(r.gpu),
-                format!("{:.1}%", r.cpu),
-                fmt_bytes(r.rss),
-                fmt_bytes(r.swap),
-                fmt_bytes(r.dmab),
-                bar_str(r.pct, 10)
-            )
-        } else {
-            format!(
-                "{prefix}{:<24}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}  {}",
-                r.name.chars().take(24).collect::<String>(),
-                r.n,
-                fmt_bytes(r.pss),
-                fmt_bytes(r.uss),
-                format!("{:.1}%", r.pct),
-                fmt_bytes(r.gpu),
-                format!("{:.1}%", r.cpu),
-                bar_str(r.pct, 10)
-            )
+        let name = match mark_idx {
+            Some(n) => format!("[{n}] {}", r.name),
+            None => r.name.clone(),
         };
 
         let bar_color = if r.pct >= 10.0 {
@@ -482,7 +464,6 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         } else {
             hx("#22c55e")
         };
-
         let row_bg = if is_cursor {
             hx("#283044")
         } else if mark_idx.is_some() {
@@ -490,22 +471,49 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         } else {
             hx("#141821")
         };
+        let fg = hx("#e5e7eb");
+
+        let values: [String; 10] = [
+            name,
+            r.n.to_string(),
+            fmt_bytes(r.pss),
+            fmt_bytes(r.uss),
+            format!("{:.1}%", r.pct),
+            fmt_bytes(r.gpu),
+            format!("{:.1}%", r.cpu),
+            fmt_bytes(r.rss),
+            fmt_bytes(r.swap),
+            fmt_bytes(r.dmab),
+        ];
+
+        let mut line = row().w_full().px(8.0).py(4.0).radius(4.0).fill(row_bg)
+            .key(format!("row-{abs_idx}-{}", r.key));
+        for (i, c) in cols.iter().enumerate() {
+            if c.detail_only && !s.detail {
+                continue;
+            }
+            let mut t = text(values[i].clone()).color(fg);
+            if i == 0 {
+                t = t.truncate();
+            }
+            line = line.child(cell(c.width, c.right).child(t));
+        }
+        let fill_w = (r.pct as f32 / 100.0 * 100.0).clamp(2.0, 100.0);
+        line = line.child(
+            row().w(110.0).px(6.0).align_y(rune::Align::Center).child(
+                el().w(100.0).h(8.0).radius(4.0).fill(hx("#2a3042")).child(
+                    el().w(fill_w).h(8.0).radius(4.0).fill(bar_color),
+                ),
+            ),
+        );
 
         let row_key = r.key.clone();
-        root = root.child(
-            el().key(format!("row-{abs_idx}-{}", r.key))
-                .w_full()
-                .px(8.0).py(4.0)
-                .radius(4.0)
-                .fill(row_bg)
-                .child(text(line).color(bar_color))
-                .on_press(move |st: &mut AppState| {
-                    st.cursor = abs_idx;
-                    st.selected_key = Some(row_key.clone());
-                    st.sync_cursor_and_scroll();
-                    st.toggle_mark(row_key.clone());
-                }),
-        );
+        root = root.child(line.on_press(move |st: &mut AppState| {
+            st.cursor = abs_idx;
+            st.selected_key = Some(row_key.clone());
+            st.sync_cursor_and_scroll();
+            st.toggle_mark(row_key.clone());
+        }));
     }
 
     // Legend
@@ -533,7 +541,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         s.status_msg.clone()
     } else {
         format!(
-            "Space: mark 2 to compare  m/f/g/c/n sort  a apps/procs  d details  p pause  q quit  [{scroll_info}]"
+            "Space: mark 2 to compare  click header or m/f/g/c/n to sort (again = reverse)  a apps/procs  d details  p pause  q quit  [{scroll_info}]"
         )
     };
     if s.paused {
