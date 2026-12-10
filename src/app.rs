@@ -73,16 +73,17 @@ impl AppState {
         }
     }
 
-    pub fn tick(&mut self) {
-        if !self.paused
-            && self.last_refresh.elapsed() >= Duration::from_secs_f64(self.cli.interval)
-        {
-            if let Ok(mut c) = self.collector.lock() {
-                self.procs = c.collect(!self.cli.no_gpu);
-            }
-            self.last_refresh = Instant::now();
-            self.rebuild();
+    /// Re-sample processes. Returns false while paused so nothing redraws.
+    pub fn tick(&mut self) -> bool {
+        if self.paused {
+            return false;
         }
+        if let Ok(mut c) = self.collector.lock() {
+            self.procs = c.collect(!self.cli.no_gpu);
+        }
+        self.last_refresh = Instant::now();
+        self.rebuild();
+        true
     }
 
     pub fn rebuild(&mut self) {
@@ -630,9 +631,17 @@ fn placeholder_state() -> AppState {
 }
 
 pub fn build_app(cli: CliArgs, rune_args: Vec<String>) -> App<AppState> {
+    let period = Duration::from_secs_f64(cli.interval);
     let initial = AppState::new(cli);
-    App::new(AppSpec::new("truemem", (1100.0, 700.0), placeholder_state, view))
+    let app = App::new(AppSpec::new("truemem", (1100.0, 700.0), placeholder_state, view))
         .args(rune_args)
-        .init(move || initial)
+        .init(move || initial);
+    let handle = app.handle();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(period);
+            handle.update_if(|s, _| s.tick());
+        }
+    });
+    app
 }
-

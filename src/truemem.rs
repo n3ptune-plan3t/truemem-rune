@@ -23,7 +23,7 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             vs: None,
-            interval: 2.0,
+            interval: 1.0,
             processes: false,
             details: false,
             no_gpu: false,
