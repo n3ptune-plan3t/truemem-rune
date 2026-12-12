@@ -1,8 +1,10 @@
+use crate::gpu::{GpuCollector, GpuInfo};
+use crate::gpu_view::gpu_panel;
 use crate::truemem::*;
 use rune::{App, AppSpec, Color, Cx, El, Key, KeyEvent, Tx, WheelEvent, WheelHandler, col, el, row, text};
 
 /// `#rrggbb` (sRGB) to rune's linear `Color`.
-fn hx(s: &str) -> Color {
+pub fn hx(s: &str) -> Color {
     let h = s.trim_start_matches('#');
     let ch = |i: usize| {
         let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
@@ -21,7 +23,14 @@ pub struct AppState {
     pub cli: CliArgs,
     pub collector: std::sync::Arc<std::sync::Mutex<CollectorState>>,
     pub procs: Vec<ProcSample>,
+    /// Unfiltered rows (compare looks marks up here); `rows` is what the search leaves visible.
+    pub all_rows: Vec<Row>,
     pub rows: Vec<Row>,
+    pub query: String,
+    pub searching: bool,
+    pub gpus: Vec<GpuInfo>,
+    pub gpu_collector: std::sync::Arc<std::sync::Mutex<GpuCollector>>,
+    pub show_gpu: bool,
     pub totals: Totals,
     pub last_refresh: Instant,
     pub by_app: bool,
@@ -46,15 +55,25 @@ impl AppState {
         let by_app = !cli.processes;
         let sort = SortCol::Pss;
         let sort_asc = default_asc(sort);
-        let (rows, totals) = sorted_rows(&procs, by_app, sort, sort_asc);
+        let (all_rows, totals) = sorted_rows(&procs, by_app, sort, sort_asc);
+        let query = cli.search.clone();
+        let rows = filter_rows(all_rows.clone(), &query);
         let selected_key = rows.first().map(|r| r.key.clone());
         let detail = cli.details;
+        let mut gpu_collector = GpuCollector::new();
+        let gpus = if cli.no_gpu { Vec::new() } else { gpu_collector.sample(&collector.pdev_busy) };
 
         Self {
             cli,
             collector: std::sync::Arc::new(std::sync::Mutex::new(collector)),
             procs,
+            all_rows,
             rows,
+            query,
+            searching: false,
+            gpus,
+            gpu_collector: std::sync::Arc::new(std::sync::Mutex::new(gpu_collector)),
+            show_gpu: true,
             totals,
             last_refresh: Instant::now(),
             by_app,
@@ -78,8 +97,16 @@ impl AppState {
         if self.paused {
             return false;
         }
+        let mut busy = std::collections::HashMap::new();
         if let Ok(mut c) = self.collector.lock() {
             self.procs = c.collect(!self.cli.no_gpu);
+            busy = c.pdev_busy.clone();
+        }
+        if !self.cli.no_gpu {
+            if let Ok(mut g) = self.gpu_collector.lock() {
+                g.apply_nv_procs(&mut self.procs);
+                self.gpus = g.sample(&busy);
+            }
         }
         self.last_refresh = Instant::now();
         self.rebuild();
@@ -88,8 +115,11 @@ impl AppState {
 
     pub fn rebuild(&mut self) {
         let (rows, totals) = sorted_rows(&self.procs, self.by_app, self.sort, self.sort_asc);
-        self.rows = rows;
+        self.all_rows = rows;
+        self.rows = filter_rows(self.all_rows.clone(), &self.query);
         self.totals = totals;
+        let panels = if self.show_gpu { self.gpus.len().min(2) } else { 0 };
+        self.page_size = 20usize.saturating_sub(5 * panels).max(6);
         self.sync_cursor_and_scroll();
     }
 
@@ -171,8 +201,54 @@ impl AppState {
         }
     }
 
+    pub fn start_search(&mut self) {
+        self.comparing = false;
+        self.searching = true;
+    }
+
+    /// Query text changed: jump back to the top of the (re)filtered list.
+    fn query_changed(&mut self) {
+        self.cursor = 0;
+        self.scroll_offset = 0;
+        self.selected_key = None;
+        self.rebuild();
+        self.selected_key = self.rows.first().map(|r| r.key.clone());
+    }
+
+    pub fn clear_search(&mut self) {
+        self.searching = false;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.query_changed();
+        }
+    }
+
+    pub fn search_backspace(&mut self) {
+        if self.query.pop().is_some() {
+            self.query_changed();
+        }
+    }
+
+    /// Typed text while the search box is active (also handles paste / IME chunks).
+    pub fn search_text(&mut self, t: &str) {
+        let before = self.query.len();
+        self.query.extend(t.chars().filter(|c| !c.is_control()));
+        if self.query.len() != before {
+            self.query_changed();
+        }
+    }
+
     pub fn handle_key_char(&mut self, ch: char) {
         self.status_msg.clear();
+        if self.searching {
+            match ch {
+                '\r' | '\n' => self.searching = false,
+                '\x1b' => self.clear_search(),
+                '\x08' | '\x7f' => self.search_backspace(),
+                c => self.search_text(&c.to_string()),
+            }
+            return;
+        }
         let lower = ch.to_ascii_lowercase();
 
         if self.comparing {
@@ -191,6 +267,11 @@ impl AppState {
                 self.marks.clear();
                 self.cursor = 0;
                 self.scroll_offset = 0;
+                self.rebuild();
+            }
+            '/' => self.start_search(),
+            'u' => {
+                self.show_gpu = !self.show_gpu;
                 self.rebuild();
             }
             'd' => self.detail = !self.detail,
@@ -265,19 +346,27 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                     }
                 }
                 Key::Escape => {
-                    if st.comparing {
+                    if st.searching || !st.query.is_empty() {
+                        st.clear_search();
+                    } else if st.comparing {
                         st.comparing = false;
                     }
                 }
+                Key::Backspace => st.search_backspace(),
+                Key::Command('f') => st.start_search(),
                 Key::Enter => {
-                    if st.comparing {
+                    if st.searching {
+                        st.searching = false;
+                    } else if st.comparing {
                         st.comparing = false;
                     } else if st.marks.len() == 2 {
                         st.comparing = true;
                     }
                 }
                 Key::Text(t) => {
-                    if let Some(c) = t.chars().next() {
+                    if st.searching {
+                        st.search_text(t);
+                    } else if let Some(c) = t.chars().next() {
                         st.handle_key_char(c);
                     }
                 }
@@ -347,6 +436,37 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                 .on_press(|st: &mut AppState| st.handle_key_char('p')),
         );
 
+    let search_label = if s.searching {
+        format!("/ {}▏", s.query)
+    } else if s.query.is_empty() {
+        "Search [/]".to_string()
+    } else {
+        format!("Search: {} [Esc clears]", s.query)
+    };
+    controls = controls.child(
+        el().key("btn-search")
+            .w(260.0)
+            .px(10.0).py(5.0)
+            .radius(6.0)
+            .fill(if s.searching { hx("#1d3557") } else { hx("#222632") })
+            .child(text(search_label).color(hx("#f3f4f6")).truncate())
+            .on_press(|st: &mut AppState| st.start_search()),
+    );
+    if !s.query.is_empty() {
+        controls = controls.child(
+            row().px(6.0).align_y(rune::Align::Center).child(
+                text(format!("{} of {} match", s.rows.len(), s.all_rows.len())).color(hx("#9ca3af")),
+            ),
+        );
+    }
+    controls = controls.child(
+        el().key("btn-gpu")
+            .px(10.0).py(5.0)
+            .radius(6.0)
+            .fill(hx("#222632"))
+            .child(text(if s.show_gpu { "Hide GPU [u]" } else { "GPU [u]" }).color(hx("#f3f4f6")))
+            .on_press(|st: &mut AppState| st.handle_key_char('u')),
+    );
     root = root.child(controls);
 
     // Summary block
@@ -364,8 +484,8 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     // Comparison overlay / screen
     if s.comparing && s.marks.len() == 2 {
-        let ra = s.rows.iter().find(|r| r.key == s.marks[0]);
-        let rb = s.rows.iter().find(|r| r.key == s.marks[1]);
+        let ra = s.all_rows.iter().find(|r| r.key == s.marks[0]);
+        let rb = s.all_rows.iter().find(|r| r.key == s.marks[1]);
         let cmp_lines = match (ra, rb) {
             (Some(a), Some(b)) => compare_lines(a, b),
             _ => vec![
@@ -402,6 +522,10 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         return root.child(cmp_box);
     }
 
+    if s.show_gpu && !s.gpus.is_empty() {
+        root = root.child(gpu_panel(s));
+    }
+
     // Table: fixed-width cells so every column lines up; headers sort on click.
     struct Col {
         title: &'static str,
@@ -417,6 +541,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         Col { title: "Frees", width: 92.0, right: true, sort: Some(SortCol::Uss), detail_only: false },
         Col { title: "%RAM", width: 70.0, right: true, sort: Some(SortCol::Pss), detail_only: false },
         Col { title: "GPU", width: 92.0, right: true, sort: Some(SortCol::Gpu), detail_only: false },
+        Col { title: "GPU%", width: 70.0, right: true, sort: Some(SortCol::GpuPct), detail_only: false },
         Col { title: "CPU", width: 70.0, right: true, sort: Some(SortCol::Cpu), detail_only: false },
         Col { title: "RSS", width: 92.0, right: true, sort: Some(SortCol::Rss), detail_only: true },
         Col { title: "Swap", width: 92.0, right: true, sort: Some(SortCol::Swap), detail_only: true },
@@ -444,6 +569,9 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     }
     header = header.child(row().w(110.0).px(6.0).child(text("Bar").color(hx("#f9fafb"))));
     root = root.child(header);
+    if s.rows.is_empty() && !s.query.is_empty() {
+        root = root.child(text(format!("No app or process matches \"{}\"", s.query)).key("no-match").color(hx("#9ca3af")));
+    }
 
     // Visible scrolled slice
     let start = s.scroll_offset.min(s.rows.len());
@@ -474,13 +602,14 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         };
         let fg = hx("#e5e7eb");
 
-        let values: [String; 10] = [
+        let values: [String; 11] = [
             name,
             r.n.to_string(),
             fmt_bytes(r.pss),
             fmt_bytes(r.uss),
             format!("{:.1}%", r.pct),
             fmt_bytes(r.gpu),
+            if r.gpu_pct >= 0.05 { format!("{:.0}%", r.gpu_pct) } else { "-".to_string() },
             format!("{:.1}%", r.cpu),
             fmt_bytes(r.rss),
             fmt_bytes(r.swap),
@@ -542,7 +671,7 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         s.status_msg.clone()
     } else {
         format!(
-            "Space: mark 2 to compare  click header or m/f/g/c/n to sort (again = reverse)  a apps/procs  d details  p pause  q quit  [{scroll_info}]"
+            "/ search  Space: mark 2 to compare  click header or m/f/g/e/c/n to sort  a apps/procs  d details  u GPU  p pause  q quit  [{scroll_info}]"
         )
     };
     if s.paused {
@@ -561,31 +690,47 @@ pub fn print_once(cli: &CliArgs) {
     let _ = c.collect(!cli.no_gpu);
     std::thread::sleep(Duration::from_millis(500));
     let procs = c.collect(!cli.no_gpu);
+    let mut procs = procs;
+    let mut gpus = Vec::new();
+    if !cli.no_gpu {
+        let mut g = GpuCollector::new();
+        if g.has_nvidia() {
+            g.poll_nvidia_now();
+        }
+        g.apply_nv_procs(&mut procs);
+        gpus = g.sample(&c.pdev_busy);
+    }
     let (rows, tot) = build_rows(&procs, !cli.processes, SortCol::Pss);
+    let rows = filter_rows(rows, &cli.search);
 
     for line in summary_lines(&tot) {
         println!("{line}");
     }
+    for line in crate::gpu::text_lines(&gpus, tot.gpu) {
+        println!("{line}");
+    }
     println!();
     println!(
-        "{:<28}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}  Bar",
+        "{:<28}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}{:>7}  Bar",
         if !cli.processes { "App" } else { "Process" },
         "Procs",
         "RAM",
         "Frees",
         "%RAM",
         "GPU",
+        "GPU%",
         "CPU"
     );
     for r in rows.iter().take(cli.top) {
         println!(
-            "{:<28}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}  {}",
+            "{:<28}{:>7}{:>10}{:>10}{:>7}{:>10}{:>7}{:>7}  {}",
             r.name.chars().take(28).collect::<String>(),
             r.n,
             fmt_bytes(r.pss),
             fmt_bytes(r.uss),
             format!("{:.1}%", r.pct),
             fmt_bytes(r.gpu),
+            format!("{:.0}%", r.gpu_pct),
             format!("{:.1}%", r.cpu),
             bar_str(r.pct, 10)
         );

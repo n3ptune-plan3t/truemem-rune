@@ -17,6 +17,7 @@ pub struct CliArgs {
     pub no_gpu: bool,
     pub once: bool,
     pub top: usize,
+    pub search: String,
 }
 
 impl Default for CliArgs {
@@ -29,6 +30,7 @@ impl Default for CliArgs {
             no_gpu: false,
             once: false,
             top: 20,
+            search: String::new(),
         }
     }
 }
@@ -66,6 +68,10 @@ pub fn parse_args(argv: &[String]) -> (CliArgs, Vec<String>) {
                 args.once = true;
                 i += 1;
             }
+            "-s" | "--search" if i + 1 < argv.len() => {
+                args.search = argv[i + 1].clone();
+                i += 2;
+            }
             "--top" if i + 1 < argv.len() => {
                 if let Ok(v) = argv[i + 1].parse::<usize>() {
                     args.top = v.max(1);
@@ -96,6 +102,9 @@ pub struct ProcSample {
     pub gpu: u64,
     pub cpu: f64,
     pub dma: HashMap<String, u64>,
+    /// GPU engine busy time (ns, busiest engine per DRM client) keyed by PCI address.
+    pub eng: HashMap<String, u64>,
+    pub gpu_pct: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +121,9 @@ pub struct Row {
     pub cpu: f64,
     pub pct: f64,
     pub lim: u64,
+    pub gpu_pct: f64,
+    /// Lowercase search haystack: name, process names and pids.
+    pub hay: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +136,7 @@ pub enum SortCol {
     Rss,
     Swap,
     Dmab,
+    GpuPct,
 }
 
 impl SortCol {
@@ -137,6 +150,7 @@ impl SortCol {
             'r' => Some(Self::Rss),
             's' => Some(Self::Swap),
             'x' => Some(Self::Dmab),
+            'e' => Some(Self::GpuPct),
             _ => None,
         }
     }
@@ -151,6 +165,7 @@ impl SortCol {
             Self::Rss => "RSS (r)",
             Self::Swap => "Swap (s)",
             Self::Dmab => "DMABUF (x)",
+            Self::GpuPct => "GPU% (e)",
         }
     }
 }
@@ -168,6 +183,9 @@ pub struct Totals {
 pub struct CollectorState {
     pub last_instant: Option<Instant>,
     pub prev_ticks: HashMap<u32, u64>,
+    pub prev_eng: HashMap<(u32, String), u64>,
+    /// Summed per-app GPU busy % per PCI address from the last collect.
+    pub pdev_busy: HashMap<String, f64>,
     pub page_size: u64,
     pub clk_tck: f64,
     pub ncpu: f64,
@@ -186,6 +204,8 @@ impl CollectorState {
         Self {
             last_instant: None,
             prev_ticks: HashMap::new(),
+            prev_eng: HashMap::new(),
+            pdev_busy: HashMap::new(),
             page_size,
             clk_tck,
             ncpu,
@@ -202,6 +222,8 @@ impl CollectorState {
 
         let mut samples = Vec::new();
         let mut next_ticks = HashMap::new();
+        let mut next_eng: HashMap<(u32, String), u64> = HashMap::new();
+        let mut busy: HashMap<String, f64> = HashMap::new();
 
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
@@ -221,6 +243,17 @@ impl CollectorState {
                             p.cpu = (delta_ticks / self.clk_tck / dt) * 100.0 / self.ncpu;
                         }
                     }
+                    for (pd, &ns) in &p.eng {
+                        let k = (p.pid, pd.clone());
+                        if dt > 0.0 {
+                            if let Some(&prev) = self.prev_eng.get(&k) {
+                                let pct = (ns.saturating_sub(prev) as f64 / (dt * 1e9) * 100.0).min(100.0);
+                                p.gpu_pct += pct;
+                                *busy.entry(pd.clone()).or_insert(0.0) += pct;
+                            }
+                        }
+                        next_eng.insert(k, ns);
+                    }
                     samples.push(p);
                 }
             }
@@ -228,6 +261,8 @@ impl CollectorState {
 
         self.last_instant = Some(now);
         self.prev_ticks = next_ticks;
+        self.prev_eng = next_eng;
+        self.pdev_busy = busy;
         samples
     }
 
@@ -261,6 +296,8 @@ impl CollectorState {
             gpu: 0,
             cpu: 0.0,
             dma: HashMap::new(),
+            eng: HashMap::new(),
+            gpu_pct: 0.0,
         };
 
         if let Some(sm) = read_lossy(&format!("{base}/smaps_rollup")) {
@@ -284,9 +321,10 @@ impl CollectorState {
 
         sample.name = resolve_app_name(pid, &comm);
         if want_gpu {
-            let (gpu, dma) = scan_gpu(pid);
+            let (gpu, dma, eng) = scan_gpu(pid);
             sample.gpu = gpu;
             sample.dma = dma;
+            sample.eng = eng;
         }
         Some(sample)
     }
@@ -391,13 +429,14 @@ fn resolve_app_name(pid: u32, comm: &str) -> String {
     }
 }
 
-fn scan_gpu(pid: u32) -> (u64, HashMap<String, u64>) {
+fn scan_gpu(pid: u32) -> (u64, HashMap<String, u64>, HashMap<String, u64>) {
+    let mut eng_map: HashMap<String, u64> = HashMap::new();
     let mut gpu_total: u64 = 0;
     let mut seen_clients = HashSet::new();
     let mut dma_map: HashMap<String, u64> = HashMap::new();
 
     let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return (0, dma_map);
+        return (0, dma_map, eng_map);
     };
 
     for entry in fds.flatten() {
@@ -433,6 +472,16 @@ fn scan_gpu(pid: u32) -> (u64, HashMap<String, u64>) {
                 .map(|(_, v)| to_bytes(v))
                 .sum();
             gpu_total = gpu_total.saturating_add(if tot_sum > 0 { tot_sum } else { mem_sum });
+            let busiest = kv
+                .iter()
+                .filter(|(k, _)| k.starts_with("drm-engine-") && !k.starts_with("drm-engine-capacity-"))
+                .map(|(_, v)| to_bytes(v))
+                .max()
+                .unwrap_or(0);
+            if busiest > 0 {
+                let pdev = kv.get("drm-pdev").cloned().unwrap_or_default();
+                *eng_map.entry(pdev).or_insert(0) += busiest;
+            }
         } else if tgt_str.contains("dmabuf") {
             if let Some(info) = read_lossy(&format!("/proc/{pid}/fdinfo/{fd_name}")) {
                 let kv = kv_lines(&info);
@@ -446,7 +495,7 @@ fn scan_gpu(pid: u32) -> (u64, HashMap<String, u64>) {
         }
     }
 
-    (gpu_total, dma_map)
+    (gpu_total, dma_map, eng_map)
 }
 
 pub fn meminfo() -> (u64, u64) {
@@ -470,6 +519,8 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
         gpu: u64,
         cpu: f64,
         lim: u64,
+        gpu_pct: f64,
+        hay: String,
         dma: HashMap<String, u64>,
     }
 
@@ -482,6 +533,7 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
         } else {
             format!("{} ({})", p.name, p.pid)
         };
+        let key_lower = key.to_lowercase();
         let acc = groups.entry(key.clone()).or_insert_with(|| Acc {
             key: key.clone(),
             base_name: key,
@@ -493,6 +545,8 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
             gpu: 0,
             cpu: 0.0,
             lim: 0,
+            gpu_pct: 0.0,
+            hay: key_lower,
             dma: HashMap::new(),
         });
         acc.n += 1;
@@ -503,6 +557,16 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
         acc.gpu = acc.gpu.saturating_add(p.gpu);
         acc.cpu += p.cpu;
         acc.lim = acc.lim.saturating_add(p.lim);
+        acc.gpu_pct += p.gpu_pct;
+        let comm = p.comm.to_lowercase();
+        if !acc.hay.contains(&comm) {
+            acc.hay.push(' ');
+            acc.hay.push_str(&comm);
+        }
+        if acc.n <= 64 {
+            acc.hay.push(' ');
+            acc.hay.push_str(&p.pid.to_string());
+        }
         for (k, v) in &p.dma {
             acc.dma.insert(k.clone(), *v);
             all_dma.insert(k.clone(), *v);
@@ -532,6 +596,8 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
                 cpu: acc.cpu,
                 pct,
                 lim: acc.lim,
+                gpu_pct: acc.gpu_pct,
+                hay: acc.hay,
             }
         })
         .collect();
@@ -545,6 +611,7 @@ pub fn build_rows(procs: &[ProcSample], by_app: bool, sort: SortCol) -> (Vec<Row
         SortCol::Rss => rows.sort_by(|a, b| b.rss.cmp(&a.rss)),
         SortCol::Swap => rows.sort_by(|a, b| b.swap.cmp(&a.swap)),
         SortCol::Dmab => rows.sort_by(|a, b| b.dmab.cmp(&a.dmab)),
+        SortCol::GpuPct => rows.sort_by(|a, b| b.gpu_pct.total_cmp(&a.gpu_pct)),
     }
 
     let totals = Totals {
@@ -614,6 +681,20 @@ pub fn summary_lines(tot: &Totals) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// Every whitespace-separated term must appear in the app name, a process name or a pid.
+pub fn row_matches(r: &Row, query: &str) -> bool {
+    query
+        .split_whitespace()
+        .all(|t| r.hay.contains(&t.to_lowercase()))
+}
+
+pub fn filter_rows(rows: Vec<Row>, query: &str) -> Vec<Row> {
+    if query.trim().is_empty() {
+        return rows;
+    }
+    rows.into_iter().filter(|r| row_matches(r, query)).collect()
 }
 
 pub fn find_app<'a>(rows: &'a [Row], query: &str) -> Option<&'a Row> {
@@ -772,4 +853,43 @@ pub fn compare_lines(ra: &Row, rb: &Row) -> Vec<String> {
         lines.push("Limited info for one app: run with sudo for exact numbers.".to_string());
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(pid: u32, comm: &str, name: &str) -> ProcSample {
+        ProcSample {
+            pid,
+            comm: comm.into(),
+            name: name.into(),
+            ticks: 0,
+            lim: 0,
+            rss: 1,
+            pss: 1,
+            uss: 1,
+            swap: 0,
+            gpu: 0,
+            cpu: 0.0,
+            dma: HashMap::new(),
+            eng: HashMap::new(),
+            gpu_pct: 0.0,
+        }
+    }
+
+    #[test]
+    fn search_matches_name_comm_and_pid() {
+        let procs = vec![
+            sample(100, "firefox", "firefox"),
+            sample(101, "Web Content", "firefox"),
+            sample(200, "konsole", "konsole"),
+        ];
+        let (rows, _) = build_rows(&procs, true, SortCol::Pss);
+        assert_eq!(filter_rows(rows.clone(), "FIRE").len(), 1);
+        assert_eq!(filter_rows(rows.clone(), "web content").len(), 1);
+        assert_eq!(filter_rows(rows.clone(), "200").len(), 1);
+        assert_eq!(filter_rows(rows.clone(), "fire kon").len(), 0);
+        assert_eq!(filter_rows(rows, "  ").len(), 2);
+    }
 }
