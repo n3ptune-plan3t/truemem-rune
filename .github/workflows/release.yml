@@ -212,6 +212,11 @@ jobs:
           HERE="$(dirname "$(readlink -f "${0}")")"
           export PATH="${HERE}/usr/bin:${PATH}"
           export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH:-}"
+          # Default to native Wayland when a Wayland session is available.
+          # Override with WINIT_UNIX_BACKEND=x11 to force X11.
+          if [ -z "${WINIT_UNIX_BACKEND:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            export WINIT_UNIX_BACKEND=wayland
+          fi
           exec "${HERE}/usr/bin/truemem-rune" "$@"
           EOF
           chmod +x "$APPDIR/AppRun"
